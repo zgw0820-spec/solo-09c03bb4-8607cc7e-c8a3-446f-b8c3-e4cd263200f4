@@ -12,4 +12,7 @@ services:
       TRAIN_SEED: "20240607"
       TRAIN_DEFAULT_DELAY_MS: "0"
       TRAIN_CLAIM_LEASE_MS: "5000"
+      # Optional artificial latency per full-MSE score (ms), for demos that
+      # need to observe scoring concurrency. 0 = disabled.
+      TRAIN_SCORE_DELAY_MS: "0"
     restart: unless-stopped

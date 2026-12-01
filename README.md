@@ -22,13 +22,21 @@ bash demo/curl_examples.sh
 docker compose down
 ```
 
+评分并发压测（需先以慢评分启动服务）：
+
+```bash
+TRAIN_N_SAMPLES=360000 TRAIN_SCORE_DELAY_MS=250 TRAIN_CLAIM_LEASE_MS=20000 \
+  uvicorn app.main:app --port 8000
+python demo/scoring_stress.py
+```
+
 ### 本地开发
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt -r requirements-dev.txt
 uvicorn app.main:app --reload --port 8000
-pytest                                 # 21 个测试
+pytest                                 # 30 个测试
 python demo/two_workers.py             # 两个独立 worker 并发训练
 ```
 
@@ -118,7 +126,31 @@ claim(v) ──compute──▶ submit
 | GET | `/recompute` | 活动/排队/已完成的重算 |
 | GET | `/events` | 最近的协议事件（排障用） |
 | POST | `/predict` | `{"window":[a,b,c]}`，省略则用数据集末尾窗口 |
-| POST | `/admin/reset` | 重置模型与全部训练状态 |
+| POST | `/admin/reset` | 重置模型与全部训练状态（立即返回，不等评分） |
+| POST | `/admin/score-fault` | 诊断用：让接下来 N 次全量评分失败 `{"fail_next":N,"message":"..."}` |
+
+### 全量 MSE 评分（`/submit`、`/model`、`/state`）
+
+训练更新与评分解耦：提交先**生效**并固定 `update_step`，评分在锁外异步完成。
+
+- `/submit`（`applied` / `already_applied`）、`/model`、`/state` 响应均带
+  `training_mse`、`scored_version`、`score_error`。`scored_version` 恒等于
+  产生该 MSE 的步号（`/submit` 中即 `update_step`，`/model` 中即 `version`）。
+- 评分键为 `(round_id, version)`；`round_id` 每次重置 +1。重置前已在等待的
+  请求仍返回**原轮**该步的分数，新轮同号步按新权重独立计分。
+- 并发请求同一 `(round_id, version)` 只算一次（single-flight）；全局最多
+  `MAX_PARALLEL_SCORES = 2` 个全量评分同时在跑（信号量），其余排队。
+- 等待评分时**不持有状态锁**：其他批次仍可领批/提交生效，`/predict` 与
+  `/admin/reset` 立即返回（评分本身 `asyncio.to_thread`，不阻塞事件循环）。
+- 评分失败**不回滚**更新：响应返回已生效的 `update_step` 与 `score_error`，
+  `training_mse=null`。失败结果不缓存，重送同一任务（`same job_id`，仍是
+  `already_applied`）或再读 `/model` 会重试并补回该步分数；该批 `applications`
+  仍保持 1。
+- 评分慢不阻塞训练：大 `TRAIN_N_SAMPLES` 下可在 `TRAIN_SCORE_DELAY_MS`
+  模拟长耗时，或调大样本量做真实压测（见第 6 节实测）。
+- 评分计数（`score_requests`、`score_computations`、`score_cache_hits`、
+  `score_failures`、`score_max_active` 等）是服务级诊断，重置不清零；
+  其余 `stats`（`applied_steps` 等）随轮清零。
 
 ### 返回状态一览
 
@@ -174,12 +206,16 @@ final: version=36, applied_batches=36/36, training_mse=0.022
 
 ```
 $ pytest
-21 passed
+30 passed
 ```
 
 覆盖：数据集确定性、梯度与数值微分一致性、一步内陈旧接受、两步陈旧拒绝、
 重算期间“一步额度 + 之后阻塞”、每批幂等、租约过期与重领、重算接管在途任务、
-两工作器并发全流程收敛、API 各错误码（404/422）、模拟延迟触发重算。
+两工作器并发全流程收敛、API 各错误码（404/422）、模拟延迟触发重算，以及
+评分语义：响应 MSE 与自身权重/步号一致、同轮同步号并发只算一次、
+全局评分并发上限 2、等待评分不阻塞领批/更新/predict、重置立即返回、
+重置前后的等待请求取原轮分数且新轮同号步独立计分、评分失败返回
+生效步号 + 错误且重送可补取分数且每批只应用一次。
 
 并发压测（36 批随机打乱、两个 asyncio 工作器、随机 0–20 ms 延迟）实测：
 
@@ -196,6 +232,38 @@ errors: NONE
 `version == 36`。训练 MSE 从初始 0.0338 降至 ~0.018（最小二乘最优约 0.0091，
 SGD 单轮未完全收敛属预期）。
 
+### 大样本评分压测（本次新增）
+
+服务以真实 `uvicorn` 单进程运行，写入实测结果：
+
+**A. `TRAIN_N_SAMPLES=360000`，`TRAIN_SCORE_DELAY_MS=250`，两个工作器：**
+
+```
+5.46s wall 内 score_max_active=2，36 步全部应用，每批 applications=1
+score stats: requests=37, computations=36, cache_hits=1, max_active=2
+per-response weight/step consistency errors: NONE
+/model 等待当前步评分: 300 ms（其余请求不受阻）
+predict during training: p50 6 ms / max 76 ms
+claim(already_applied) during training: p50 5 ms / max 73 ms
+dedup: 8 个并发 /model 对同步同轮 → computations +0
+reset while score waiting: 2 ms 返回，等待中的旧请求仍拿到原轮 step-1 的 MSE
+score failure -> status=applied, update_step=1, scored_version=1,
+                score_error="RecomputeError: boom"; 重送后补回同一 MSE
+```
+
+**B. `TRAIN_N_SAMPLES=3600000`（360 万样本，单次全量 MSE ≈ 18 ms，无人工延迟）：**
+
+```
+cold /model (v0 score): 166 ms
+wall=3.3s version=36 applied=36/36 mse=0.018428 scored_version=36
+score stats: requests=37, computations=37, cache_hits=0, max_active=2
+predict during heavy training: p50 9 ms / max 78 ms
+responses: 36, all applied, scored_version == update_step for all
+```
+
+关键点：全量评分从原来的“持锁同步计算”改为“锁外 single-flight + 线程池”，
+因此调大 `TRAIN_N_SAMPLES` 后 `/submit`、`/model`、`/state` 不再互相卡住训练。
+
 ---
 
 ## 7. 设计取舍与未完成项
@@ -211,6 +279,10 @@ SGD 单轮未完全收敛属预期）。
   即重算窗口内模型最多前进 1 步，这也是“重算结果最多落后一步、必然可应用”的原因。
 - 重算只能由工作器主动 `claim(phase="recompute")` 驱动（`auto` 模式会自动选择），
   没有后台自动重算线程；若无人认领，该批会保持待重算。
+- 评分与训练解耦：`(round_id, version)` 单飞缓存，最多 2 个并发全量评分；
+  评分用 `asyncio.to_thread` 调 NumPy，避免大样本阻塞事件循环。
+  权重快照保留最近 2 轮（含进行中的任务），再早的步骤会返回
+  `score_error`（权重已释放），但更新本身仍已生效。
 
 **未完成 / 已知限制**
 
@@ -218,6 +290,8 @@ SGD 单轮未完全收敛属预期）。
   `Dockerfile`/`docker-compose.yml` 已做静态校验（YAML 可解析、路径与命令一致），
   并按同一 uvicorn 命令在本地跑通服务与全部演示。
 - 无持久化（重启即重置）、无鉴权、无指标导出（Prometheus 等）。
+- 评分失败只记录在响应/`score_error`，没有告警；失败重试由后续读取触发，
+  没有独立后台重试队列。`/admin/score-fault` 是诊断注入，生产应移除。
 - 单进程内存状态不支持多副本；工作器崩溃依赖 5 s 租约兜底，而非心跳续约。
 - 未实现早停/学习率调度；模型固定为 3 阶线性 AR。
 
@@ -232,10 +306,11 @@ app/
   trainer.py   有界陈旧度 / 重算状态机 / 幂等 / 领批租约
   main.py      FastAPI 路由与请求模型
 tests/
-  test_trainer.py  协议单元测试（13）
-  test_api.py      API 集成测试（8）
+  test_trainer.py  协议与评分单元测试（20）
+  test_api.py      API 集成测试（10）
 demo/
-  demo.py          单进程双工作器完整演示
+  demo.py          单进程双工作器完整演示（含评分去重/失败场景）
+  scoring_stress.py 评分并发、重置隔离、评分失败实测脚本
   two_workers.py   两个独立进程并发训练
   curl_examples.sh 纯 curl 演示
 Dockerfile / docker-compose.yml / requirements*.txt / pytest.ini

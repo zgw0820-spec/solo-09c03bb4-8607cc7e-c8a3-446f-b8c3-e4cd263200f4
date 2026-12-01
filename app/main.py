@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from .data import N_BATCHES, N_SAMPLES, SEED
 from .trainer import (
+    MAX_PARALLEL_SCORES,
     MAX_RECOMPUTE_ALLOWANCE,
     MAX_STALENESS,
     BatchNotFound,
@@ -24,6 +25,7 @@ CONFIG = TrainerConfig(
     n_batches=int(os.getenv("TRAIN_N_BATCHES", str(N_BATCHES))),
     seed=int(os.getenv("TRAIN_SEED", str(SEED))),
     claim_lease_ms=int(os.getenv("TRAIN_CLAIM_LEASE_MS", "5000")),
+    score_delay_ms=int(os.getenv("TRAIN_SCORE_DELAY_MS", "0")),
 )
 
 trainer = Trainer(CONFIG)
@@ -33,7 +35,8 @@ app = FastAPI(
     version="1.0.0",
     description=(
         "Two-worker asynchronous linear-regression training with bounded "
-        "staleness and synchronous recompute of stale batches."
+        "staleness, synchronous recompute of stale batches, and deduplicated "
+        "bounded-parallel full-MSE scoring of each applied step."
     ),
 )
 
@@ -67,6 +70,13 @@ class PredictRequest(BaseModel):
     )
 
 
+class ScoreFaultRequest(BaseModel):
+    fail_next: int = Field(
+        ..., ge=0, description="Fail the next N full-MSE scorings (0 disables)"
+    )
+    message: Optional[str] = Field(None, description="Error message to report")
+
+
 # --------------------------------------------------------------------- routes
 @app.get("/health")
 async def health() -> dict:
@@ -82,8 +92,10 @@ async def config() -> dict:
         "n_batches": CONFIG.n_batches,
         "seed": CONFIG.seed,
         "claim_lease_ms": CONFIG.claim_lease_ms,
+        "score_delay_ms": CONFIG.score_delay_ms,
         "max_staleness": MAX_STALENESS,
         "max_recompute_allowance": MAX_RECOMPUTE_ALLOWANCE,
+        "max_parallel_scores": MAX_PARALLEL_SCORES,
     }
 
 
@@ -180,3 +192,10 @@ async def predict(req: PredictRequest) -> dict:
 @app.post("/admin/reset")
 async def reset() -> dict:
     return await trainer.reset()
+
+
+@app.post("/admin/score-fault")
+async def score_fault(req: ScoreFaultRequest) -> dict:
+    """Diagnostic: inject scoring failures to exercise error reporting."""
+
+    return await trainer.set_score_fault(req.fail_next, req.message)

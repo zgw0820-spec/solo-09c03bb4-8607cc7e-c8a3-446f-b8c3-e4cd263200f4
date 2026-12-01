@@ -170,6 +170,56 @@ async def main() -> None:
 
         show("final model", await call(client, "GET", "/model"))
         show("prediction", await call(client, "POST", "/predict", json={}))
+
+        # --- Part 5: scoring is deduplicated ---------------------------------
+        # Reset (also exercises /admin/reset returning without waiting on any
+        # score), then land one step.  Six concurrent readers of that step
+        # must share a single full-MSE computation.
+        await call(client, "POST", "/admin/reset")
+        c_dedup = await call(client, "POST", "/claim",
+                             json={"worker_id": "worker-A", "batch_id": "batch-000"})
+        applied = await call(client, "POST", "/submit",
+                             json={"worker_id": "worker-A",
+                                   "job_id": c_dedup["job_id"]})
+        print(f"dedup probe applied step {applied['update_step']}, "
+              f"mse={applied['training_mse']:.6f}, "
+              f"scored_version={applied['scored_version']}")
+        stats_before = (await call(client, "GET", "/model"))["stats"]
+        await asyncio.gather(
+            *[call(client, "GET", "/model") for _ in range(6)]
+        )
+        stats_after = (await call(client, "GET", "/model"))["stats"]
+        print("concurrent /model on the same step: "
+              f"score_computations +{stats_after['score_computations'] - stats_before['score_computations']}, "
+              f"score_cache_hits +{stats_after['score_cache_hits'] - stats_before['score_cache_hits']}")
+
+        # --- Part 6: a scoring failure never rolls back the update ----------
+        await call(client, "POST", "/admin/score-fault",
+                   json={"fail_next": 1, "message": "demo score outage"})
+        c = await call(client, "POST", "/claim",
+                       json={"worker_id": "worker-A", "batch_id": "batch-001"})
+        if c["status"] == "already_applied":
+            print("batch-001 already applied in this run; skipping fault demo")
+        else:
+            r = await call(client, "POST", "/submit",
+                           json={"worker_id": "worker-A", "job_id": c["job_id"]})
+            show("submit whose score failed (update still effective)", {
+                "status": r["status"],
+                "update_step": r["update_step"],
+                "scored_version": r["scored_version"],
+                "training_mse": r["training_mse"],
+                "score_error": r["score_error"],
+            })
+            again = await call(client, "POST", "/submit",
+                               json={"worker_id": "worker-A", "job_id": c["job_id"]})
+            show("resubmit recovers that step's MSE (batch applied once)", {
+                "status": again["status"],
+                "update_step": again["update_step"],
+                "scored_version": again["scored_version"],
+                "training_mse": again["training_mse"],
+            })
+
+
         batches = (await call(client, "GET", "/batches"))["batches"]
         show("per-batch computed vs update step", [
             {

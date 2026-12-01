@@ -106,3 +106,51 @@ def test_resubmit_returns_original_step(client):
     assert second["status"] == "already_applied"
     assert second["update_step"] == first["update_step"]
     assert second["repeated"] is True
+
+
+def test_model_reports_consistent_score(client):
+    c = client.post(
+        "/claim", json={"worker_id": "w", "batch_id": "batch-000"}
+    ).json()
+    r = client.post(
+        "/submit", json={"worker_id": "w", "job_id": c["job_id"]}
+    ).json()
+    assert r["scored_version"] == r["update_step"] == 1
+    assert r["score_error"] is None
+    model = client.get("/model").json()
+    assert model["scored_version"] == model["version"] == 1
+    state = client.get("/state").json()
+    assert state["model"]["scored_version"] == state["model"]["version"]
+    assert state["model"]["training_mse"] == model["training_mse"]
+
+
+def test_score_fault_endpoint_reports_error_and_recovery(client):
+    from app import main as main_module
+
+    trainer = main_module.trainer
+    assert client.get("/config").json()["max_parallel_scores"] == 2
+
+    client.post("/admin/score-fault", json={"fail_next": 1, "message": "boom"})
+    c = client.post(
+        "/claim", json={"worker_id": "w", "batch_id": "batch-000"}
+    ).json()
+    r = client.post(
+        "/submit", json={"worker_id": "w", "job_id": c["job_id"]}
+    ).json()
+    assert r["status"] == "applied"
+    assert r["update_step"] == 1
+    assert r["scored_version"] == 1
+    assert r["training_mse"] is None
+    assert "boom" in r["score_error"]
+
+    # Same job resubmitted recovers the step-1 score; batch applied once.
+    again = client.post(
+        "/submit", json={"worker_id": "w", "job_id": c["job_id"]}
+    ).json()
+    assert again["status"] == "already_applied"
+    assert again["update_step"] == 1
+    assert again["scored_version"] == 1
+    assert again["training_mse"] is not None
+    assert again["score_error"] is None
+    assert client.get("/batches/batch-000").json()["applications"] == 1
+    assert trainer._score_counters["score_failures"] == 1

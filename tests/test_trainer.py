@@ -263,3 +263,220 @@ def test_two_workers_full_protocol_converges(trainer):
         assert snap["training_mse"] < initial
 
     run(go())
+
+
+# --------------------------------------------------------------------- scoring
+from app.trainer import MAX_PARALLEL_SCORES  # noqa: E402
+
+
+def _score_key(trainer, job_id):
+    job = trainer._jobs[job_id]
+    return job.update_round_id, job.update_step
+
+
+def test_applied_score_matches_applied_weights_and_step(trainer):
+    async def go():
+        c = await trainer.claim("A", "batch-000")
+        r = await trainer.submit("A", c["job_id"])
+        assert r["status"] == "applied"
+        assert r["scored_version"] == r["update_step"] == 1
+        expected = mse_loss(
+            trainer.dataset.X, trainer.dataset.y,
+            np.asarray(r["weights"]), r["bias"],
+        )
+        assert abs(r["training_mse"] - expected) < 1e-12
+        assert r["score_error"] is None
+        snap = await trainer.model_snapshot()
+        assert snap["scored_version"] == snap["version"] == 1
+        assert abs(snap["training_mse"] - expected) < 1e-12
+        state = await trainer.state()
+        assert state["model"]["scored_version"] == 1
+
+    run(go())
+
+
+def test_concurrent_reads_of_same_step_score_once():
+    trainer = Trainer(
+        TrainerConfig(n_batches=4, score_delay_ms=120, learning_rate=0.1)
+    )
+
+    async def go():
+        # Version 0 of the current round is unscored right after reset.
+        snapshots = await asyncio.gather(
+            *[trainer.model_snapshot() for _ in range(5)]
+        )
+        stats = (await trainer.model_snapshot())["stats"]
+        assert stats["score_computations"] == 1
+        assert stats["score_cache_hits"] >= 1
+        values = [s["training_mse"] for s in snapshots]
+        assert values == [values[0]] * len(values)
+
+    run(go())
+
+
+def test_at_most_two_full_scores_run_in_parallel():
+    trainer = Trainer(
+        TrainerConfig(n_batches=8, score_delay_ms=80, learning_rate=0.1)
+    )
+
+    async def go():
+        # Apply five distinct steps without triggering scoring (test hook),
+        # then ask for all five scores at once.
+        keys = []
+        for i in range(5):
+            c = await trainer.claim("A", f"batch-{i:03d}")
+            _, key = trainer._submit_unlocked("A", c["job_id"])
+            keys.append(key)
+        await asyncio.gather(*[trainer._score_step(*k) for k in keys])
+        stats = (await trainer.model_snapshot())["stats"]
+        assert stats["score_computations"] == 5
+        assert stats["score_max_active"] == MAX_PARALLEL_SCORES
+
+    run(go())
+
+
+def test_scoring_wait_does_not_block_claim_update_or_predict():
+    trainer = Trainer(
+        TrainerConfig(n_batches=6, score_delay_ms=250, learning_rate=0.1)
+    )
+
+    async def go():
+        c1 = await trainer.claim("A", "batch-000")
+        slow = asyncio.create_task(trainer.submit("A", c1["job_id"]))
+        # Give the slow submit time to apply step 1 and start waiting on its
+        # full-MSE score.
+        await asyncio.sleep(0.03)
+
+        c2 = await trainer.claim("B", "batch-001", delay_ms=1)
+        # The second worker can still land its update while the first waits.
+        quick = asyncio.create_task(trainer.submit("B", c2["job_id"]))
+        await asyncio.sleep(0.03)
+        # Read the version without going through /model, whose own score
+        # request would queue behind the first one.
+        assert trainer.version == 2
+        assert not slow.done()
+        assert not quick.done()
+
+        prediction = await asyncio.wait_for(trainer.predict(), timeout=0.02)
+        assert prediction["model_version"] == 2
+
+        r1, r2 = await asyncio.gather(slow, quick)
+        assert r1["training_mse"] is not None
+        assert r2["training_mse"] is not None
+
+    run(go())
+
+
+def test_reset_returns_before_pending_score_finishes():
+    trainer = Trainer(
+        TrainerConfig(n_batches=4, score_delay_ms=300, learning_rate=0.1)
+    )
+
+    async def go():
+        c = await trainer.claim("A", "batch-000")
+        waiting = asyncio.create_task(trainer.submit("A", c["job_id"]))
+        await asyncio.sleep(0.03)
+        reset = await asyncio.wait_for(trainer.reset(), timeout=0.05)
+        assert reset["version"] == 0
+        assert waiting.done() is False
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+    run(go())
+
+
+def test_waiter_before_reset_keeps_old_round_score():
+    trainer = Trainer(
+        TrainerConfig(n_batches=4, score_delay_ms=200, learning_rate=0.1)
+    )
+
+    async def go():
+        # Round R: apply batch-000 (step 1), then resubmit it so the score
+        # request is delayed while it waits on the semaphore/delay.
+        c = await trainer.claim("A", "batch-000")
+        await trainer.submit("A", c["job_id"])
+        old_round = trainer.round_id
+        old_weights = trainer.weights.copy()
+        old_bias = float(trainer.bias)
+        old_mse = mse_loss(
+            trainer.dataset.X, trainer.dataset.y, old_weights, old_bias
+        )
+
+        # Reset while the old round's step-1 score is still being requested.
+        # Use a slow score via direct _score_step to control timing.
+        trainer.config.score_delay_ms = 200
+        waiter = asyncio.create_task(trainer._score_step(old_round, 1))
+        await asyncio.sleep(0.02)
+        await trainer.reset()
+        assert trainer.round_id == old_round + 1
+
+        # New round: land a *different* step 1 (different weights).
+        c2 = await trainer.claim("A", "batch-001")
+        _, new_key = trainer._submit_unlocked("A", c2["job_id"])
+        assert new_key == (trainer.round_id, 1)
+        new_weights = trainer.weights.copy()
+        new_bias = float(trainer.bias)
+        new_mse = mse_loss(
+            trainer.dataset.X, trainer.dataset.y, new_weights, new_bias
+        )
+        assert abs(new_mse - old_mse) > 1e-6
+
+        old_score = await waiter
+        assert old_score["round_id"] == old_round
+        assert old_score["version"] == 1
+        assert abs(old_score["mse"] - old_mse) < 1e-12
+
+        new_score = await trainer._score_step(*new_key)
+        assert new_score["round_id"] == new_round_id(trainer)
+        assert abs(new_score["mse"] - new_mse) < 1e-12
+
+    run(go())
+
+
+def new_round_id(trainer) -> int:
+    return trainer.round_id
+
+
+def test_score_failure_reports_step_and_recovers_on_resubmit():
+    trainer = Trainer(
+        TrainerConfig(n_batches=4, learning_rate=0.1)
+    )
+
+    async def go():
+        await trainer.set_score_fault(2, "injected score outage")
+        c = await trainer.claim("A", "batch-000")
+        r = await trainer.submit("A", c["job_id"])
+        # The update is effective even though scoring failed.
+        assert r["status"] == "applied"
+        assert r["update_step"] == 1
+        assert r["scored_version"] == 1
+        assert r["training_mse"] is None
+        assert "injected score outage" in r["score_error"]
+
+        # /model retries the score; the second injected fault hits it too.
+        snap = await trainer.model_snapshot()
+        assert snap["version"] == 1
+        assert snap["training_mse"] is None
+        assert snap["scored_version"] == 1
+        assert snap["score_error"] is not None
+
+        # The failure was not cached: resubmitting the same job retrieves
+        # step 1's score without updating the batch again.
+        again = await trainer.submit("A", c["job_id"])
+        assert again["status"] == "already_applied"
+        assert again["repeated"] is True
+        assert again["update_step"] == 1
+        assert again["scored_version"] == 1
+        assert again["training_mse"] is not None
+        assert again["score_error"] is None
+        expected = mse_loss(
+            trainer.dataset.X, trainer.dataset.y, trainer.weights, trainer.bias
+        )
+        assert abs(again["training_mse"] - expected) < 1e-12
+
+        detail = await trainer.batch_detail("batch-000")
+        assert detail["applications"] == 1
+        stats = (await trainer.model_snapshot())["stats"]
+        assert stats["score_failures"] == 2
+
+    run(go())

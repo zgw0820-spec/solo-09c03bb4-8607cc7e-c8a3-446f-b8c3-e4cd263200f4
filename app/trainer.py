@@ -17,8 +17,27 @@ Consistency rules implemented here (see README for the full rationale):
 * A batch is updated at most once.  Re-submitting a job for a batch that has
   already been updated returns the original ``update_step``.
 
+Full-dataset MSE scoring is decoupled from training:
+
+* An update is applied and its ``update_step`` fixed first; scoring of that
+  step's weights happens afterwards, outside the state lock.
+* Scoring is keyed by ``(round_id, version)`` where ``round_id`` advances on
+  every reset, so a waiter that started before a reset still receives the
+  score of the *old* round, while the new round scores its own step numbers
+  independently.
+* Concurrent requests for the same ``(round_id, version)`` share one scoring
+  task (single-flight); the whole service runs at most
+  ``MAX_PARALLEL_SCORES = 2`` full scorings at a time.
+* While a request waits for a score, other batches can still be claimed and
+  applied, and ``/predict`` / ``/admin/reset`` return immediately.
+* A scoring failure never rolls back an applied update: the response still
+  carries the effective step plus a ``score_error``.  Failed score entries
+  are not cached, so re-submitting the same job (or reading ``/model``) can
+  retry and retrieve that step's score; the batch is still applied once.
+
 All mutation is guarded by an ``asyncio.Lock``.  The simulated compute delay
-happens *outside* the lock so that other workers keep making progress.
+and the full-MSE scoring run outside the lock (scoring also runs in a worker
+thread) so that other workers keep making progress.
 """
 
 from __future__ import annotations
@@ -28,7 +47,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional
+from typing import Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -38,6 +57,8 @@ from .model import mse_gradient, mse_loss
 MAX_STALENESS = 1
 MAX_RECOMPUTE_ALLOWANCE = 1
 MAX_EVENTS = 400
+MAX_PARALLEL_SCORES = 2
+SCORE_RETENTION_ROUNDS = 2
 
 
 class BatchNotFound(KeyError):
@@ -56,6 +77,7 @@ class TrainerConfig:
     n_batches: int = 36
     seed: int = 20240607
     claim_lease_ms: int = 5000
+    score_delay_ms: int = 0
 
     def validate(self) -> None:
         if self.learning_rate <= 0:
@@ -64,6 +86,8 @@ class TrainerConfig:
             raise ValueError("default_batch_delay_ms must be >= 0")
         if self.claim_lease_ms <= 0:
             raise ValueError("claim_lease_ms must be positive")
+        if self.score_delay_ms < 0:
+            raise ValueError("score_delay_ms must be >= 0")
 
 
 @dataclass
@@ -73,6 +97,7 @@ class BatchState:
     applied_job_id: Optional[str] = None
     applications: int = 0
     loss_at_update: Optional[float] = None
+    update_round_id: Optional[int] = None
 
     @property
     def applied(self) -> bool:
@@ -86,6 +111,7 @@ class Job:
     worker_id: str
     phase: str  # "normal" | "recompute"
     computed_version: int
+    computed_round_id: int = 0
     gradient: Optional[np.ndarray] = None
     grad_bias: Optional[float] = None
     loss: Optional[float] = None
@@ -93,6 +119,28 @@ class Job:
     created_at: float = field(default_factory=time.time)
     status: str = "pending"  # pending | applied | superseded
     update_step: Optional[int] = None
+    update_round_id: Optional[int] = None
+
+
+@dataclass
+class ScoreEntry:
+    """Single-flight full-MSE scoring of one ``(round_id, version)`` step."""
+
+    round_id: int
+    version: int
+    status: str = "pending"  # pending | done | failed
+    mse: Optional[float] = None
+    error: Optional[str] = None
+    task: Optional["asyncio.Task"] = None
+
+    def snapshot(self) -> dict:
+        return {
+            "version": self.version,
+            "round_id": self.round_id,
+            "mse": self.mse,
+            "score_error": self.error,
+            "score_pending": self.status == "pending",
+        }
 
 
 @dataclass
@@ -135,6 +183,20 @@ class Trainer:
             b.batch_id: b for b in self.dataset.batches
         }
         self._lock = asyncio.Lock()
+        self._score_semaphore = asyncio.Semaphore(MAX_PARALLEL_SCORES)
+        # Diagnostic fault injection for scoring (see /admin/score-fault).
+        self.score_faults_remaining = 0
+        self.score_fault_message = "injected scoring failure"
+        # Scoring counters are service-lifetime diagnostics: they are not
+        # zeroed by /admin/reset (unlike the per-round ``stats``).
+        self._score_counters = {
+            "score_requests": 0,
+            "score_computations": 0,
+            "score_cache_hits": 0,
+            "score_failures": 0,
+            "score_active": 0,
+            "score_max_active": 0,
+        }
         self._reset_unlocked()
 
     # ------------------------------------------------------------------ state
@@ -142,6 +204,7 @@ class Trainer:
         self.weights = np.zeros(self.dataset.n_features, dtype=np.float64)
         self.bias = 0.0
         self.version = 0
+        self.round_id = getattr(self, "round_id", 0) + 1
         self.batch_state: Dict[str, BatchState] = {
             b.batch_id: BatchState() for b in self.dataset.batches
         }
@@ -156,6 +219,33 @@ class Trainer:
         self._recompute_history: List[dict] = []
         self.batch_delays: Dict[str, int] = {}
         self._events: Deque[dict] = deque(maxlen=MAX_EVENTS)
+
+        # Full-MSE scoring state, keyed by (round_id, version).  Entries from
+        # earlier rounds are pruned on reset, except the immediately previous
+        # round whose waiters may still be in flight.
+        self._scores: Dict[Tuple[int, int], ScoreEntry] = getattr(
+            self, "_scores", {}
+        )
+        self._weights_history: Dict[Tuple[int, int], Tuple[np.ndarray, float]] = (
+            getattr(self, "_weights_history", {})
+        )
+        if self._scores or self._weights_history:
+            cutoff = self.round_id - SCORE_RETENTION_ROUNDS
+            # Keep in-flight entries regardless of age: a waiter may still be
+            # blocked on that task even if two resets happened meanwhile.
+            self._scores = {
+                k: v
+                for k, v in self._scores.items()
+                if k[0] > cutoff or (v.task is not None and not v.task.done())
+            }
+            self._weights_history = {
+                k: v for k, v in self._weights_history.items() if k[0] > cutoff
+            }
+        self._weights_history[(self.round_id, 0)] = (
+            self.weights.copy(),
+            float(self.bias),
+        )
+
         self.stats = {
             "claims": 0,
             "submits": 0,
@@ -175,16 +265,21 @@ class Trainer:
     async def reset(self) -> dict:
         async with self._lock:
             self._reset_unlocked()
-            self._log("reset")
+            self._log("reset", round_id=self.round_id)
+            # Deliberately does not wait for the round's initial score: a
+            # reset must return promptly even while other scorings are busy.
             return self.model_snapshot_unlocked()
 
     async def model_snapshot(self) -> dict:
         async with self._lock:
-            return self.model_snapshot_unlocked()
+            snapshot = self.model_snapshot_unlocked()
+            score_key = (self.round_id, self.version)
+        return await self._fill_score(snapshot, score_key)
 
     def model_snapshot_unlocked(self) -> dict:
         return {
             "version": self.version,
+            "round_id": self.round_id,
             "weights": [float(w) for w in self.weights],
             "bias": float(self.bias),
             "learning_rate": self.config.learning_rate,
@@ -194,10 +289,14 @@ class Trainer:
                 1 for s in self.batch_state.values() if s.applied
             ),
             "total_batches": len(self.dataset.batches),
-            "training_mse": mse_loss(
-                self.dataset.X, self.dataset.y, self.weights, self.bias
-            ),
-            "stats": dict(self.stats),
+            # Filled in asynchronously by _fill_score(); scoring never runs
+            # while the state lock is held.  ``training_mse`` always belongs
+            # to ``scored_version`` (the model version in this snapshot).
+            "training_mse": None,
+            "scored_version": self.version,
+            "score_error": None,
+            "score_pending": True,
+            "stats": {**self.stats, **self._score_stats()},
         }
 
     def batch_summary_unlocked(self, batch_id: str) -> dict:
@@ -209,6 +308,7 @@ class Trainer:
             "applied": state.applied,
             "computed_version": state.computed_version,
             "update_step": state.update_step,
+            "update_round_id": state.update_round_id,
             "applied_job_id": state.applied_job_id,
             "applications": state.applications,
             "loss_at_update": state.loss_at_update,
@@ -229,7 +329,7 @@ class Trainer:
 
     async def state(self) -> dict:
         async with self._lock:
-            return {
+            snapshot = {
                 "model": self.model_snapshot_unlocked(),
                 "batches": [
                     self.batch_summary_unlocked(b.batch_id)
@@ -237,6 +337,11 @@ class Trainer:
                 ],
                 "recompute": self._recompute_snapshot_unlocked(),
             }
+            score_key = (self.round_id, self.version)
+        snapshot["model"] = await self._fill_score(
+            snapshot["model"], score_key
+        )
+        return snapshot
 
     async def events(self, limit: int = 100) -> List[dict]:
         async with self._lock:
@@ -260,8 +365,10 @@ class Trainer:
             "worker_id": job.worker_id,
             "phase": job.phase,
             "computed_version": job.computed_version,
+            "computed_round_id": job.computed_round_id,
             "status": job.status,
             "update_step": job.update_step,
+            "update_round_id": job.update_round_id,
             "loss": job.loss,
             "delay_ms": job.delay_ms,
         }
@@ -403,6 +510,138 @@ class Trainer:
             attempt=rc.attempts,
         )
 
+    # --------------------------------------------------------------- scoring
+    async def _fill_score(self, snapshot: dict, key: Tuple[int, int]) -> dict:
+        """Attach the full-MSE score for ``key = (round_id, version)``."""
+
+        score = await self._score_step(*key)
+        snapshot["training_mse"] = score["mse"]
+        snapshot["scored_version"] = score["version"]
+        snapshot["score_error"] = score["score_error"]
+        snapshot["score_pending"] = False
+        return snapshot
+
+    async def _score_step(self, round_id: int, version: int) -> dict:
+        """Return the cached/in-flight score for one round+version.
+
+        Concurrent callers for the same key share a single computation.  A
+        failed computation is not cached: the next caller (e.g. a resubmit of
+        the same job, or a fresh /model read) starts a retry.
+        """
+
+        key = (round_id, version)
+        self._bump_score("score_requests")
+        entry = self._scores.get(key)
+        if entry is not None and entry.status != "failed":
+            self._bump_score("score_cache_hits")
+            assert entry.task is not None
+            # shield: if the caller is cancelled, the shared task must still
+            # finish so other waiters and the cache get the result.
+            return await asyncio.shield(entry.task)
+
+        weights, bias = self._weights_history.get(key, (None, None))
+        if weights is None:
+            return {
+                "version": version,
+                "round_id": round_id,
+                "mse": None,
+                "score_error": (
+                    f"score unavailable for round {round_id} step {version}: "
+                    "weights were released"
+                ),
+                "score_pending": False,
+            }
+
+        entry = ScoreEntry(round_id=round_id, version=version)
+        self._scores[key] = entry
+        entry.task = asyncio.create_task(
+            self._compute_score(key, weights, bias)
+        )
+        return await asyncio.shield(entry.task)
+
+    def _score_stats(self) -> dict:
+        """Scoring counters kept outside ``stats`` so a reset cannot zero them.
+
+        Exposed through ``model_snapshot_unlocked``'s ``stats`` field merged
+        with the round-scoped training counters.
+        """
+
+        return dict(self._score_counters)
+
+    def _bump_score(self, name: str, amount: int = 1) -> None:
+        self._score_counters[name] += amount
+
+    async def _compute_score(
+        self, key: Tuple[int, int], weights: np.ndarray, bias: float
+    ) -> dict:
+        entry = self._scores[key]
+        async with self._score_semaphore:
+            self._bump_score("score_active")
+            self._score_counters["score_max_active"] = max(
+                self._score_counters["score_max_active"],
+                self._score_counters["score_active"],
+            )
+            try:
+                self._bump_score("score_computations")
+                self._log(
+                    "score_started",
+                    round_id=entry.round_id,
+                    version=entry.version,
+                )
+                if self.config.score_delay_ms:
+                    await asyncio.sleep(self.config.score_delay_ms / 1000.0)
+                if self.score_faults_remaining > 0:
+                    self.score_faults_remaining -= 1
+                    raise RecomputeError(self.score_fault_message)
+                mse = await asyncio.to_thread(
+                    mse_loss, self.dataset.X, self.dataset.y, weights, bias
+                )
+                entry.mse = float(mse)
+                entry.status = "done"
+                self._log(
+                    "score_completed",
+                    round_id=entry.round_id,
+                    version=entry.version,
+                    mse=entry.mse,
+                )
+            except Exception as exc:  # scoring must never roll back an update
+                entry.status = "failed"
+                entry.error = f"{type(exc).__name__}: {exc}"
+                # Do not cache failures: a retry can recover this step's score.
+                if self._scores.get(key) is entry:
+                    del self._scores[key]
+                self._bump_score("score_failures")
+                self._log(
+                    "score_failed",
+                    round_id=entry.round_id,
+                    version=entry.version,
+                    error=entry.error,
+                )
+            finally:
+                self._bump_score("score_active", -1)
+                if self._score_counters["score_active"] < 0:
+                    self._score_counters["score_active"] = 0
+            return entry.snapshot()
+
+    async def set_score_fault(
+        self, fail_next: int, message: Optional[str] = None
+    ) -> dict:
+        """Diagnostic hook: force the next ``fail_next`` scorings to fail."""
+
+        async with self._lock:
+            self.score_faults_remaining = max(0, int(fail_next))
+            if message:
+                self.score_fault_message = message
+            self._log(
+                "score_fault_set",
+                fail_next=self.score_faults_remaining,
+                message=self.score_fault_message,
+            )
+            return {
+                "fail_next": self.score_faults_remaining,
+                "message": self.score_fault_message,
+            }
+
     # ---------------------------------------------------------------- claim
     async def claim(
         self,
@@ -449,9 +688,8 @@ class Trainer:
                     "applied_job_id": state.applied_job_id,
                     "model_version": self.version,
                 }
-
-            recompute_state = self._recompute_status_for(batch_id)
             active = self._recompute
+            recompute_state = self._recompute_status_for(batch_id)
             if phase == "auto":
                 if active is not None and active.batch_id == batch_id:
                     phase = "recompute"
@@ -531,6 +769,7 @@ class Trainer:
             job_id = uuid.uuid4().hex
             self._reserve_unlocked(batch_id, job_id)
             claimed_version = self.version
+            claimed_round = self.round_id
             claimed_weights = self.weights.copy()
             claimed_bias = float(self.bias)
             self.stats["claims"] += 1
@@ -543,6 +782,7 @@ class Trainer:
                 job_id=job_id,
                 phase=phase,
                 computed_version=claimed_version,
+                computed_round_id=claimed_round,
                 delay_ms=delay_ms,
             )
 
@@ -563,6 +803,7 @@ class Trainer:
                 worker_id=worker_id,
                 phase=phase,
                 computed_version=claimed_version,
+                computed_round_id=claimed_round,
                 gradient=grad_w,
                 grad_bias=grad_b,
                 loss=loss,
@@ -607,160 +848,179 @@ class Trainer:
     # --------------------------------------------------------------- submit
     async def submit(self, worker_id: str, job_id: str) -> dict:
         async with self._lock:
-            self.stats["submits"] += 1
-            job = self._jobs.get(job_id)
-            if job is None:
-                return {
-                    "status": "rejected",
-                    "reason": "unknown_job",
-                    "job_id": job_id,
-                }
-            if job.worker_id != worker_id:
-                return {
-                    "status": "rejected",
-                    "reason": "worker_mismatch",
-                    "job_id": job_id,
-                }
+            result, score_key = self._submit_unlocked(worker_id, job_id)
+        if score_key is None:
+            return result
+        # Await the score outside the lock: other batches stay claimable and
+        # updatable, and /predict or a reset can return first.  The score key
+        # pins the round, so a reset in the meantime cannot swap it for the
+        # new round's same-numbered step.
+        score = await self._score_step(*score_key)
+        result["training_mse"] = score["mse"]
+        result["scored_version"] = score["version"]
+        result["score_error"] = score["score_error"]
+        return result
 
-            batch_id = job.batch_id
-            self._expire_pending_unlocked(batch_id)
-            state = self.batch_state[batch_id]
-            base = {
-                "job_id": job.job_id,
-                "batch_id": batch_id,
-                "worker_id": job.worker_id,
-                "phase": job.phase,
-                "computed_version": job.computed_version,
-                "model_version": self.version,
-            }
+    def _submit_unlocked(
+        self, worker_id: str, job_id: str
+    ) -> Tuple[dict, Optional[Tuple[int, int]]]:
+        self.stats["submits"] += 1
+        job = self._jobs.get(job_id)
+        if job is None:
+            return {
+                "status": "rejected",
+                "reason": "unknown_job",
+                "job_id": job_id,
+            }, None
+        if job.worker_id != worker_id:
+            return {
+                "status": "rejected",
+                "reason": "worker_mismatch",
+                "job_id": job_id,
+            }, None
 
-            if job.status == "applied":
-                self.stats["duplicate_requests"] += 1
-                self._log(
-                    "resubmit_applied_job", batch_id=batch_id, job_id=job_id
-                )
-                return {
-                    **base,
-                    "status": "already_applied",
-                    "repeated": True,
-                    "update_step": job.update_step,
-                    "computed_version": state.computed_version,
-                    "applied_job_id": state.applied_job_id,
-                }
+        batch_id = job.batch_id
+        self._expire_pending_unlocked(batch_id)
+        state = self.batch_state[batch_id]
+        base = {
+            "job_id": job.job_id,
+            "batch_id": batch_id,
+            "worker_id": job.worker_id,
+            "phase": job.phase,
+            "computed_version": job.computed_version,
+            "model_version": self.version,
+        }
 
-            if state.applied:
-                job.status = "superseded"
-                self._release_unlocked(batch_id, job_id)
-                self.stats["duplicate_requests"] += 1
-                self._log(
-                    "resubmit_batch_applied", batch_id=batch_id, job_id=job_id
-                )
-                return {
-                    **base,
-                    "status": "already_applied",
-                    "repeated": False,
-                    "update_step": state.update_step,
-                    "applied_job_id": state.applied_job_id,
-                    "applied_computed_version": state.computed_version,
-                }
-
-            if self._pending.get(batch_id) != job_id:
-                self.stats["superseded"] += 1
-                if job.status == "pending":
-                    # The job was displaced (claim lease expired or a newer claim
-                    # took the batch); its reservation is already gone.
-                    job.status = "superseded"
-                return {
-                    **base,
-                    "status": "superseded",
-                    "reason": "newer_job_for_batch",
-                    "pending_job_id": self._pending.get(batch_id),
-                }
-
-            if job.status != "pending":
-                return {
-                    **base,
-                    "status": "superseded",
-                    "reason": f"job_{job.status}",
-                    "pending_job_id": self._pending.get(batch_id),
-                }
-
-            lag = self.version - job.computed_version
-            batch_recompute = self._recompute_status_for(batch_id)
-            active = self._recompute
-            owns_active = (
-                job.phase == "recompute"
-                and active is not None
-                and active.batch_id == batch_id
-            )
-
-            if batch_recompute is not None and not owns_active:
-                self.stats["deferred"] += 1
-                self._log(
-                    "deferred",
-                    batch_id=batch_id,
-                    job_id=job_id,
-                    reason=f"recompute_{batch_recompute}",
-                )
-                return {
-                    **base,
-                    "status": "deferred",
-                    "reason": f"recompute_{batch_recompute}",
-                    "stale_steps": lag,
-                    "recompute": self._recompute_snapshot_unlocked(),
-                }
-
-            if lag <= MAX_STALENESS:
-                if active is not None and not owns_active:
-                    if active.allowance <= 0:
-                        self.stats["deferred"] += 1
-                        self._log(
-                            "deferred",
-                            batch_id=batch_id,
-                            job_id=job_id,
-                            reason="waiting_for_recompute",
-                        )
-                        return {
-                            **base,
-                            "status": "deferred",
-                            "reason": "waiting_for_recompute",
-                            "stale_steps": lag,
-                            "recompute": self._recompute_snapshot_unlocked(),
-                        }
-                    active.allowance -= 1
-                    self._log(
-                        "recompute_allowance_used",
-                        batch_id=batch_id,
-                        job_id=job_id,
-                        by_worker=worker_id,
-                    )
-                return self._apply_job_unlocked(job, lag, owns_active)
-
-            # Too stale: discard the result and recompute from newest weights.
-            self.stats["rejected_stale"] += 1
-            job.status = "superseded"
-            self._release_unlocked(batch_id, job_id)
-            if owns_active:
-                assert active is not None
-                self._retry_active_recompute_unlocked(active, job.job_id)
-            elif batch_recompute is None:
-                self._schedule_recompute_unlocked(
-                    batch_id, "stale_gradient", job.job_id
-                )
+        if job.status == "applied":
+            self.stats["duplicate_requests"] += 1
             self._log(
-                "stale_rejected",
-                batch_id=batch_id,
-                job_id=job_id,
-                stale_steps=lag,
+                "resubmit_applied_job", batch_id=batch_id, job_id=job_id
             )
             return {
                 **base,
-                "status": "recompute_required",
-                "reason": "stale_gradient",
+                "status": "already_applied",
+                "repeated": True,
+                "update_step": job.update_step,
+                "computed_version": state.computed_version,
+                "applied_job_id": state.applied_job_id,
+            }, (job.update_round_id, job.update_step)
+
+        if state.applied:
+            job.status = "superseded"
+            self._release_unlocked(batch_id, job_id)
+            self.stats["duplicate_requests"] += 1
+            self._log(
+                "resubmit_batch_applied", batch_id=batch_id, job_id=job_id
+            )
+            return {
+                **base,
+                "status": "already_applied",
+                "repeated": False,
+                "update_step": state.update_step,
+                "applied_job_id": state.applied_job_id,
+                "applied_computed_version": state.computed_version,
+            }, (state.update_round_id, state.update_step)
+
+        if self._pending.get(batch_id) != job_id:
+            self.stats["superseded"] += 1
+            if job.status == "pending":
+                # The job was displaced (claim lease expired or a newer claim
+                # took the batch); its reservation is already gone.
+                job.status = "superseded"
+            return {
+                **base,
+                "status": "superseded",
+                "reason": "newer_job_for_batch",
+                "pending_job_id": self._pending.get(batch_id),
+            }, None
+
+        if job.status != "pending":
+            return {
+                **base,
+                "status": "superseded",
+                "reason": f"job_{job.status}",
+                "pending_job_id": self._pending.get(batch_id),
+            }, None
+
+        lag = self.version - job.computed_version
+        batch_recompute = self._recompute_status_for(batch_id)
+        active = self._recompute
+        owns_active = (
+            job.phase == "recompute"
+            and active is not None
+            and active.batch_id == batch_id
+        )
+
+        if batch_recompute is not None and not owns_active:
+            self.stats["deferred"] += 1
+            self._log(
+                "deferred",
+                batch_id=batch_id,
+                job_id=job_id,
+                reason=f"recompute_{batch_recompute}",
+            )
+            return {
+                **base,
+                "status": "deferred",
+                "reason": f"recompute_{batch_recompute}",
                 "stale_steps": lag,
-                "max_staleness": MAX_STALENESS,
                 "recompute": self._recompute_snapshot_unlocked(),
-            }
+            }, None
+
+        if lag <= MAX_STALENESS:
+            if active is not None and not owns_active:
+                if active.allowance <= 0:
+                    self.stats["deferred"] += 1
+                    self._log(
+                        "deferred",
+                        batch_id=batch_id,
+                        job_id=job_id,
+                        reason="waiting_for_recompute",
+                    )
+                    return {
+                        **base,
+                        "status": "deferred",
+                        "reason": "waiting_for_recompute",
+                        "stale_steps": lag,
+                        "recompute": self._recompute_snapshot_unlocked(),
+                    }, None
+                active.allowance -= 1
+                self._log(
+                    "recompute_allowance_used",
+                    batch_id=batch_id,
+                    job_id=job_id,
+                    by_worker=worker_id,
+                )
+            return self._apply_job_unlocked(job, lag, owns_active), (
+                self.round_id,
+                self.version,
+            )
+
+        # Too stale: discard the result and recompute from newest weights.
+        self.stats["rejected_stale"] += 1
+        job.status = "superseded"
+        self._release_unlocked(batch_id, job_id)
+        if owns_active:
+            assert active is not None
+            self._retry_active_recompute_unlocked(active, job.job_id)
+        elif batch_recompute is None:
+            self._schedule_recompute_unlocked(
+                batch_id, "stale_gradient", job.job_id
+            )
+        self._log(
+            "stale_rejected",
+            batch_id=batch_id,
+            job_id=job_id,
+            stale_steps=lag,
+        )
+        return {
+            **base,
+            "status": "recompute_required",
+            "reason": "stale_gradient",
+            "stale_steps": lag,
+            "max_staleness": MAX_STALENESS,
+            "recompute": self._recompute_snapshot_unlocked(),
+        }, None
 
     def _apply_job_unlocked(
         self, job: Job, lag: int, resolves_recompute: bool
@@ -772,6 +1032,11 @@ class Trainer:
         self.version += 1
         job.status = "applied"
         job.update_step = self.version
+        job.update_round_id = self.round_id
+        self._weights_history[(self.round_id, self.version)] = (
+            self.weights.copy(),
+            float(self.bias),
+        )
 
         batch_id = job.batch_id
         state = self.batch_state[batch_id]
@@ -780,6 +1045,7 @@ class Trainer:
         state.applied_job_id = job.job_id
         state.applications += 1
         state.loss_at_update = job.loss
+        state.update_round_id = self.round_id
         self._release_unlocked(batch_id, job.job_id)
         self.stats["applied_steps"] += 1
         self._log(
@@ -809,9 +1075,12 @@ class Trainer:
             "weights": [float(w) for w in self.weights],
             "bias": float(self.bias),
             "loss_at_compute": job.loss,
-            "training_mse": mse_loss(
-                self.dataset.X, self.dataset.y, self.weights, self.bias
-            ),
+            # ``training_mse`` / ``scored_version`` / ``score_error`` are filled
+            # in by submit() after the lock is released.  The score is keyed by
+            # the just-applied (round, step), so it matches these weights.
+            "training_mse": None,
+            "scored_version": self.version,
+            "score_error": None,
             "recompute_resolved": resolves_recompute,
             "recompute": self._recompute_snapshot_unlocked(),
         }
